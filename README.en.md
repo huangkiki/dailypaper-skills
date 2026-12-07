@@ -127,6 +127,10 @@ Use `daily-papers` to follow new research and `paper-reader` for a specific pape
 | [generate-mocs](skills/generate-mocs/SKILL.en.md) | Refresh paper and concept indexes |
 | [github-trending](skills/github-trending/SKILL.en.md) | Daily, weekly, and monthly project lists, plus simulation topic searches |
 
+Try the standalone arXiv XML parser in your browser. Paste an Atom feed, press Enter, then Ctrl-D to receive JSON.
+
+[![Run now](https://env.now/badges/run-now.svg)](https://env.now/bash+python/gh/huangkiki/dailypaper-skills?entrypoint=skills/daily-papers/parse_arxiv.py)
+
 I also use [Zotero AI Sidebar](https://github.com/huangkiki/zotero-ai-sidebar): these skills handle discovery and research notes, while Sidebar supports questions, translation, and follow-ups inside the PDF reader.
 
 ## 💬 FAQ
