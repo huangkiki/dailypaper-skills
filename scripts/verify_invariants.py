@@ -369,6 +369,8 @@ def verify_all() -> list[dict]:
 
 
 if __name__ == "__main__":
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     report = verify_all()
     print(json.dumps(report, ensure_ascii=False, indent=2))
     failed = [r for r in report if "COUNTEREXAMPLE" in r["status"] and not r["invariant"].startswith(("I4_", "I6b_"))]
