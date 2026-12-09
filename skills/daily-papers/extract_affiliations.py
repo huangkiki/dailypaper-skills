@@ -1,364 +1,157 @@
 #!/usr/bin/env python3
-"""Extract affiliations from PDF text (pdftotext -l 2 output via stdin).
+"""Extract affiliations from PDF header text (single-call C Aho-Corasick + Python fallback)."""
+from __future__ import annotations
 
-Usage:
-    curl -sL "https://arxiv.org/pdf/{arxiv_id}" | pdftotext -l 2 - - | python3 extract_affiliations.py
+import ctypes, json, re, sys, threading
+from pathlib import Path
 
-Output:
-    {"affiliations": ["Tsinghua University", "UC Berkeley"]}
-"""
-import json
-import re
-import sys
+_SHARED = Path(__file__).resolve().parent.parent / "_shared"
+if str(_SHARED) not in sys.path: sys.path.insert(0, str(_SHARED))
+from user_config import build_ac, load_fastcore
 
-
-# ── Institution keywords (case-insensitive matching) ──────────────────────
 INST_KEYWORDS = [
-    # Generic
-    "university", "universite", "università", "universität",
-    "institute", "laboratory", "college", "school of",
-    "center for", "centre for", "academy", "polytechnic",
-    "department of", "faculty of", "research center", "research centre",
-    "national lab",
-    # Companies / Industry
-    "google", "nvidia", "meta ai", "meta platforms", "microsoft",
-    "deepmind", "openai", "alibaba", "tencent", "baidu", "bytedance",
-    "amazon", "apple", "samsung", "huawei", "intel", "qualcomm",
-    "adobe", "salesforce", "ibm research", "uber", "waymo", "toyota",
-    "sony", "bosch", "damo academy",
-    # Well-known abbreviations / names (word-boundary aware)
-    "mit ", "csail", "stanford", "berkeley", "cmu", "caltech",
-    "eth zurich", "eth zürich", "epfl", "kaist", "inria", "mpi ",
-    "fair ", "max planck", "cnrs",
-    # Chinese universities / orgs
-    "tsinghua", "peking", "westlake", "hkust", "hku ", "fudan",
-    "sjtu", "zju", "nju", "ustc", "cuhk", "shanghaitech",
-    "chinese academy", "shanghai ai", "nanjing university",
-    "nankai", "south china",
+    "university", "universite", "università", "universität", "institute", "laboratory", "college",
+    "school of", "center for", "centre for", "academy", "polytechnic", "department of", "faculty of",
+    "research center", "research centre", "national lab", "google", "nvidia", "meta ai", "meta platforms",
+    "microsoft", "deepmind", "openai", "alibaba", "tencent", "baidu", "bytedance", "amazon", "apple",
+    "samsung", "huawei", "intel", "qualcomm", "adobe", "salesforce", "ibm research", "uber", "waymo",
+    "toyota", "sony", "bosch", "damo academy", "mit ", "csail", "stanford", "berkeley", "cmu", "caltech",
+    "eth zurich", "eth zürich", "epfl", "kaist", "inria", "mpi ", "fair ", "max planck", "cnrs",
+    "tsinghua", "peking", "westlake", "hkust", "hku ", "fudan", "sjtu", "zju", "nju", "ustc", "cuhk",
+    "shanghaitech", "chinese academy", "shanghai ai", "nanjing university", "nankai", "south china",
 ]
+_BND_SET = {"intel", "nju", "uber", "fair "}
+_SUB_KWS = tuple(k for k in INST_KEYWORDS if k not in _BND_SET)
+_NON_ASCII_KWS = tuple(k for k in INST_KEYWORDS if not k.isascii())
+_BND_RE = re.compile(r"\b(?:intel|nju|uber|fair)\b")
 
-# Header boundary markers — stop extracting when we see these
-HEADER_STOP = [
-    r"^abstract\b",
-    r"^a\s*b\s*s\s*t\s*r\s*a\s*c\s*t\b",  # spaced-out "ABSTRACT"
-    r"^1[\s.]+introduction\b",
-    r"^i\.\s+introduction\b",
-    r"^introduction\b",
-    r"^1[\s.]+related work\b",
-    r"^summary\b",
-    r"^overview\b",
-]
+_LIB, _TLS = load_fastcore(), threading.local()
+_INST_AC = build_ac(_LIB, [k.strip().encode("ascii") if k in _BND_SET else k.encode("ascii") for k in INST_KEYWORDS if k.isascii()],
+                    wbs=[1 if k in _BND_SET else 0 for k in INST_KEYWORDS if k.isascii()]) if _LIB is not None else None
+_AC_HAS_ANY, _AC_FIND_LINES = (_LIB.ac_has_any if _INST_AC else None), (_LIB.ac_find_matching_lines if _INST_AC else None)
 
-
-def extract_header(text: str) -> str:
-    """Return text from start up to Abstract/Introduction (or first ~80 lines)."""
-    lines = text.split("\n")
-    header_lines = []
-    for i, line in enumerate(lines):
-        stripped = line.strip()
-        # Skip the very first few lines (title) before checking for stop
-        if i > 3:
-            for pat in HEADER_STOP:
-                if re.match(pat, stripped, re.IGNORECASE):
-                    return "\n".join(header_lines)
-        header_lines.append(line)
-        if i > 80:
-            break
-    return "\n".join(header_lines)
-
-
-def looks_like_sentence(line: str) -> bool:
-    """Return True if the line looks like a natural language sentence, not an affiliation."""
-    low = line.lower().strip()
-    # Count lowercase words using ORIGINAL casing — affiliations are mostly proper nouns
-    orig_words = line.strip().split()
-    if len(orig_words) < 2:
-        return False
-    # Sentences tend to have many lowercase words and verbs
-    # Must use original casing, not lowered text, to detect proper nouns vs common words
-    lowercase_words = sum(1 for w in orig_words if w[0].islower() and len(w) > 2)
-    ratio = lowercase_words / len(orig_words) if orig_words else 0
-    if ratio > 0.7 and len(orig_words) > 6:
-        return True
-    words = low.split()
-    # Common sentence starters/patterns
-    # Note: "the " is excluded — too common in institution names
-    # ("The University of ...", "The Ohio State University")
-    sentence_markers = [
-        "we ", "our ", "this ", "in this", "to ", "for ",
-        "however", "although", "moreover", "furthermore", "specifically",
-        "enabling", "based on", "by ", "which ", "that ", "these ",
-        "recent", "current", "existing", "proposed", "novel",
-        "a ", "an ", "has ", "have ", "can ", "also ",
-        "experiments", "results", "demonstrate", "show that",
-        "address", "propose", "introduce", "present",
-    ]
-    if any(low.startswith(m) for m in sentence_markers):
-        # Exempt short lines that look like institution names
-        # (e.g. "The University of New South Wales")
-        if has_inst_keyword(low) and len(words) <= 8:
-            return False
-        return True
-    # Lines with multiple periods mid-text are likely sentences
-    if low.count(". ") >= 2:
-        return True
-    # Lines with parenthetical citations like (Author et al., 2024)
-    if re.search(r"\([A-Z][a-z]+ et al\.", line):
-        return True
-    # Lines containing "et al." citation patterns (even without parentheses)
-    if re.search(r"et al\.\s*[,;]?\s*\d{4}", low):
-        return True
-    # Lines with semicolons separating multiple clauses (academic text)
-    if ";" in low and len(words) > 8:
-        return True
-    return False
-
-
-def is_noise(line: str) -> bool:
-    low = line.lower().strip()
-    if len(low) < 4:
-        return True
-    if len(low) > 200:
-        return True
-    # Pure numbers / emails / URLs
-    if re.match(r"^[\d\s.,;:†‡∗*]+$", low):
-        return True
-    if re.match(r"^[a-zA-Z0-9_.+-]+@", low):
-        return True
-    if re.match(r"^(https?://|mailto:|arxiv:)", low):
-        return True
-    if re.match(r"^\d{4}\.\d{4,5}", low):
-        return True
-    # Common non-affiliation patterns
-    noise_starts = [
-        "keywords", "preprint", "under review", "published",
-        "accepted", "submitted", "proceedings", "project",
-        "code:", "model:", "correspondence", "equal contribution",
-        "project lead", "corresponding author",
-    ]
-    if any(low.startswith(ns) for ns in noise_starts):
-        return True
-    # Sentence-like text is noise
-    if looks_like_sentence(line):
-        return True
-    return False
-
-
-# Short keywords that need word-boundary matching to avoid false positives
-# e.g. "intel" in "intelligence", "nju" in "conjunction"
-_WORD_BOUNDARY_KEYWORDS = {"intel", "nju", "uber", "fair "}
-
-_BOUNDARY_PATTERNS = {
-    kw: re.compile(r"\b" + re.escape(kw.strip()) + r"\b", re.IGNORECASE)
-    for kw in _WORD_BOUNDARY_KEYWORDS
-}
+_HEADER_STOP_RE = re.compile(r"^(?:a\s*b\s*s\s*t\s*r\s*a\s*c\s*t|1[\s.]+(?:introduction|related work)|i\.\s+introduction|introduction|summary|overview)\b", re.IGNORECASE)
+_SENT_W1 = frozenset("we our this to for however although moreover furthermore specifically enabling by which that these recent current existing proposed novel a an has have can also experiments results demonstrate address propose introduce present".split())
+_SENT_W2 = frozenset(("in this", "based on", "show that"))
+_NOISE_PREFIX = ("http://", "https://", "mailto:", "arxiv:", "keywords", "preprint", "under review", "published", "accepted", "submitted", "proceedings", "project", "code:", "model:", "correspondence", "equal contribution", "project lead", "corresponding author")
+_ARXIV_START_RE, _DIGIT_RE = re.compile(r"^\d{4}\.\d{4,5}"), re.compile(r"\d")
+_CIT_RE, _ALPHA_RE = re.compile(r"\([A-Z][a-z]+ et al\.|et al\.\s*[,;]?\s*\d{4}"), re.compile(r"[A-Za-z]+")
+_SPLIT_C_RE, _SPLIT_S_RE = re.compile(r",\s*(?=\d+\s+[A-Z])"), re.compile(r"\s+(?=\d+\s+[A-Z])")
+_COPYRIGHT_RE = re.compile(r"©\s*\d{4}\s+(.+?)(?:\.|$)", re.MULTILINE)
 
 
 def has_inst_keyword(line: str) -> bool:
+    if _AC_HAS_ANY is not None:
+        if not line.isascii() and any(k in line.lower() for k in _NON_ASCII_KWS): return True
+        b = line.encode("ascii") if line.isascii() else line.encode("utf-8")
+        return bool(_AC_HAS_ANY(_INST_AC, b, len(b)))
     low = line.lower()
-    for kw in INST_KEYWORDS:
-        if kw in _WORD_BOUNDARY_KEYWORDS:
-            if _BOUNDARY_PATTERNS[kw].search(low):
-                return True
-        elif kw in low:
-            return True
-    return False
+    return any(k in low for k in _SUB_KWS) or (_BND_RE.search(low) is not None)
+
+
+def looks_like_sentence(line: str, known_inst: bool = False) -> bool:
+    s = line.strip(); words = s.split(); n = len(words)
+    if n < 2: return False
+    if n > 6 and sum(1 for w in words if w[0].islower() and len(w) > 2) > 0.7 * n: return True
+    w0 = words[0].lower().rstrip(",;:")
+    if w0 in _SENT_W1 or f"{w0} {words[1].lower()}" in _SENT_W2:
+        return not (n <= 8 and (known_inst or has_inst_keyword(s)))
+    return s.count(". ") >= 2 or (";" in s and n > 8) or ("et al." in s and bool(_CIT_RE.search(s)))
+
+
+def is_noise(line: str, known_inst: bool = False) -> bool:
+    s = line.strip()
+    if len(s) < 4 or len(s) > 200 or not s.strip("0123456789 \t.,;:†‡∗*"): return True
+    if s.lower().startswith(_NOISE_PREFIX) or ("@" in s and s.split(None, 1)[0].count("@") == 1) or (s[0].isdigit() and _ARXIV_START_RE.match(s)):
+        return True
+    return looks_like_sentence(s, known_inst=known_inst)
 
 
 def clean_affiliation(s: str) -> str:
-    """Clean up a raw affiliation string."""
-    s = s.strip()
-    # Remove leading footnote markers like "1", "1,2", "†", "*", "∥", "1)"
-    s = re.sub(r"^[\d,†‡∗*§¶∥∥ ]+[)\].]?\s*", "", s)
-    # Remove trailing footnote markers
-    s = re.sub(r"\s*[\d,†‡∗*§¶]+$", "", s)
-    # Remove curly braces, extra whitespace
-    s = s.replace("{", "").replace("}", "")
-    s = re.sub(r"\s+", " ", s).strip()
-    # Remove leading/trailing punctuation
+    s = s.strip().lstrip("0123456789,†‡∗*§¶∥ ")
+    if s and s[0] in ")].": s = s[1:].lstrip()
+    s = s.rstrip("0123456789,†‡∗*§¶ ").replace("{", "").replace("}", "")
+    if "  " in s or "\t" in s: s = " ".join(s.split())
     s = s.strip(".,;:- ")
-    # Remove "intern" suffix
-    s = re.sub(r"\s+intern$", "", s, flags=re.IGNORECASE)
-    return s
+    return s[:-7] if len(s) > 7 and s[-7:].lower() == " intern" else s
 
 
-def split_numbered_affiliations(line: str) -> list:
-    """Split 'N University A, N+1 University B' style lines.
-
-    Handles both comma-separated and space-separated numbered formats:
-    - "1 Foo University, 2 Bar Institute, 3 Baz Lab"
-    - "University of Michigan 2 Nvidia 3 Amazon 4 UC Berkeley"
-    """
-    # Pattern 1: comma-separated with numbers "1 Foo, 2 Bar"
-    parts = re.split(r",\s*(?=\d+\s+[A-Z])", line)
-    if len(parts) > 1:
-        return parts
-    # Pattern 2: space-separated with numbers between institutions
-    # "Uni of A 2 Nvidia 3 Amazon 4 UC Berkeley 5 Uni of B 6 Microsoft"
-    # Split on " N " where N is a digit followed by a capital letter
-    parts = re.split(r"\s+(?=\d+\s+[A-Z])", line)
-    if len(parts) > 1:
-        return parts
-    return [line]
+def split_numbered_affiliations(line: str) -> list[str]:
+    if not _DIGIT_RE.search(line): return [line]
+    if len(p := _SPLIT_C_RE.split(line)) > 1: return p
+    return p if len(p := _SPLIT_S_RE.split(line)) > 1 else [line]
 
 
-def add_candidate(affiliations: set, text: str):
-    """Try to split and add an affiliation candidate to the set."""
-    parts = split_numbered_affiliations(text)
+def add_candidate(affiliations: set[str], text: str, known_inst: bool = False) -> None:
+    parts = split_numbered_affiliations(text); single = known_inst and len(parts) == 1
     for part in parts:
-        cleaned = clean_affiliation(part)
-        if cleaned and has_inst_keyword(cleaned) and len(cleaned) > 3:
-            if not looks_like_sentence(cleaned) and len(cleaned) < 150:
-                affiliations.add(cleaned)
+        c = clean_affiliation(part)
+        if 3 < len(c) < 150 and (single or has_inst_keyword(c)) and not looks_like_sentence(c, known_inst=True):
+            affiliations.add(c)
 
 
 def _is_author_line(line: str) -> bool:
-    """Heuristic: line looks like author names (proper nouns separated by spaces/commas).
-
-    Requires >= 4 alphabetic words (at least 2 full names = 4 words) to avoid
-    misclassifying short institution names like 'Frontier Robotics' as author lines.
-    Lines with commas between name-like groups (e.g. "A. Smith, B. Jones") need only 3 words.
-    """
-    line = line.strip()
-    if not line or len(line) < 5:
-        return False
-    # Skip lines with clear non-author markers
-    if re.match(r"^[\d†‡∗*§¶]", line):
-        return False
-    # Author lines: mostly capitalized words, possibly with commas
-    words = re.findall(r"[A-Za-z]+", line)
-    if len(words) < 3:
-        return False
-    capitalized = sum(1 for w in words if w[0].isupper())
-    cap_ratio = capitalized / len(words)
-    # Comma-separated names pattern (e.g. "A. Smith, B. Jones, C. Lee")
-    has_commas = line.count(",") >= 2
-    if has_commas and cap_ratio >= 0.6 and len(words) >= 3:
-        return True
-    # Space-separated names need >= 4 words to distinguish from short institution names
-    return cap_ratio >= 0.6 and len(words) >= 4
+    s = line.strip()
+    if len(s) < 5 or s[0] in "0123456789†‡∗*§¶": return False
+    words = _ALPHA_RE.findall(s)
+    return len(words) >= 3 and (sum(1 for w in words if w[0].isupper()) / len(words)) >= 0.6 and (len(words) >= 4 or s.count(",") >= 2)
 
 
-def extract_positional_affiliations(header: str) -> list:
-    """Extract affiliations using positional heuristics.
-
-    Lines between the author block and Abstract that are short and not
-    noise are likely affiliations, even without keyword matches.
-    """
-    lines = header.split("\n")
-    affiliations = []
-
-    # Phase 1: Find the title (first non-empty line or first few lines)
-    # Phase 2: Find author lines (capitalized name-like lines)
-    # Phase 3: Lines after authors but before Abstract = affiliations
-
-    # Find where authors end
+def extract_positional_affiliations(lines: list[str]) -> list[str]:
     author_end = -1
-    found_author = False
     for i, line in enumerate(lines):
-        stripped = line.strip()
-        if not stripped:
-            continue
-        if i == 0:
-            continue  # skip title line
-        if _is_author_line(stripped):
-            found_author = True
-            author_end = i
-        elif found_author:
-            break  # first non-author line after authors
-
-    if not found_author or author_end < 0:
-        return []
-
-    # Collect candidate lines after author block
-    for i in range(author_end + 1, min(len(lines), author_end + 10)):
-        line = lines[i].strip()
-        if not line:
-            continue
-        # Stop at Abstract or similar
-        for pat in HEADER_STOP:
-            if re.match(pat, line, re.IGNORECASE):
-                return affiliations
-        # Skip noise
-        if is_noise(line):
-            continue
-        # Skip lines that look like author names
-        if _is_author_line(line):
-            continue
-        # Short lines (< 100 chars) that aren't sentences = likely affiliations
-        if len(line) < 100 and not looks_like_sentence(line):
-            cleaned = clean_affiliation(line)
-            if cleaned and len(cleaned) > 3:
-                affiliations.append(cleaned)
-
-    return affiliations
+        if i == 0 or not (s := line.strip()): continue
+        if _is_author_line(s): author_end = i
+        elif author_end >= 0: break
+    if author_end < 0: return []
+    out = []
+    for line in lines[author_end + 1:author_end + 10]:
+        if not (s := line.strip()): continue
+        if _HEADER_STOP_RE.match(s): break
+        if len(s) < 100 and not is_noise(s) and not _is_author_line(s) and len(c := clean_affiliation(s)) > 3: out.append(c)
+    return out
 
 
-def extract_affiliations(text: str) -> list:
-    """Main extraction logic."""
-    header = extract_header(text)
-    affiliations = set()
-
-    # Strategy 1: Lines containing institution keywords (non-sentence)
-    for line in header.split("\n"):
-        line = line.strip()
-        if not line or is_noise(line):
-            continue
-        if has_inst_keyword(line):
-            add_candidate(affiliations, line)
-
-    # Strategy 2: Numbered footnote pattern at line start "N] Institution"
-    for match in re.findall(
-        r"(?:^|\n)\s*[\[({]?\d[\])}.]?\s*([A-Z][^\n]{4,120})",
-        header,
-    ):
-        cleaned = clean_affiliation(match)
-        if cleaned and not is_noise(cleaned):
-            add_candidate(affiliations, cleaned)
-
-    # Strategy 3: Copyright line "© Year Company/University"
-    for match in re.findall(r"©\s*\d{4}\s+(.+?)(?:\.|$)", text, re.MULTILINE):
-        cleaned = clean_affiliation(match)
-        if cleaned and has_inst_keyword(cleaned) and len(cleaned) > 3:
-            affiliations.add(cleaned)
-
-    # Strategy 4: Scan first ~60 lines of full text for institution lines
-    # (catches affiliations in two-column papers where pdftotext may put
-    # affiliation lines after "Abstract" due to column ordering)
-    top_lines = text.split("\n")[:60]
-    for line in top_lines:
-        line = line.strip()
-        if not line or is_noise(line):
-            continue
-        if has_inst_keyword(line):
-            add_candidate(affiliations, line)
-
-    # Strategy 5: Positional heuristic — lines after author names and
-    # before Abstract are likely affiliations even without keyword matches
-    if not affiliations:
-        positional = extract_positional_affiliations(header)
-        for aff in positional:
-            affiliations.add(aff)
-
-    # Deduplicate: remove substrings (keep longer version)
-    result = sorted(affiliations, key=len, reverse=True)
-    final = []
-    for a in result:
-        a_low = a.lower()
-        if not any(a_low in b.lower() for b in final if a != b):
-            final.append(a)
-
+def extract_affiliations(text: str) -> list[str]:
+    header_lines: list[str] = []; pos = 0
+    for i in range(82):
+        nl = text.find("\n", pos); line = text[pos:nl] if nl >= 0 else text[pos:]
+        if i > 3 and (s0 := line.strip()) and s0[0] in "aAiIsSoO1" and _HEADER_STOP_RE.match(s0): break
+        header_lines.append(line)
+        if nl < 0: break
+        pos = nl + 1
+    scan_n = max(len(header_lines), 60); affiliations: set[str] = set(); seen_lines: set[str] = set()
+    if _AC_FIND_LINES is not None:
+        sbuf = getattr(_TLS, "spans", None)
+        if sbuf is None: sbuf = _TLS.spans = (ctypes.c_int32 * 256)()
+        is_asc = text.isascii(); b = text.encode("ascii") if is_asc else text.encode("utf-8")
+        for k in range(_AC_FIND_LINES(_INST_AC, b, len(b), scan_n, sbuf, 128)):
+            s = (text[sbuf[k * 2]:sbuf[k * 2 + 1]] if is_asc else b[sbuf[k * 2]:sbuf[k * 2 + 1]].decode("utf-8", "ignore")).strip()
+            if 4 <= len(s) <= 200 and not is_noise(s, known_inst=True): seen_lines.add(s); add_candidate(affiliations, s, known_inst=True)
+        if not is_asc:
+            for raw in text.split("\n", scan_n)[:scan_n]:
+                s = raw.strip()
+                if s and s not in seen_lines and not s.isascii() and 4 <= len(s) <= 200 and any(k in s.lower() for k in _NON_ASCII_KWS) and not is_noise(s, known_inst=True):
+                    seen_lines.add(s); add_candidate(affiliations, s, known_inst=True)
+    else:
+        for raw in text.split("\n", scan_n)[:scan_n]:
+            if 4 <= len(s := raw.strip()) <= 200 and has_inst_keyword(s) and not is_noise(s, known_inst=True):
+                seen_lines.add(s); add_candidate(affiliations, s, known_inst=True)
+    for raw in header_lines:
+        if (s := raw.strip()) and s not in seen_lines and s[0] in "0123456789[({":
+            c = clean_affiliation(s)
+            if 4 <= len(c) <= 120 and c[0].isupper() and not is_noise(c): add_candidate(affiliations, c)
+    if "©" in text:
+        for m in _COPYRIGHT_RE.findall(text):
+            if len(c := clean_affiliation(m)) > 3 and has_inst_keyword(c): affiliations.add(c)
+    if not affiliations: affiliations.update(extract_positional_affiliations(header_lines))
+    final, final_low = [], []
+    for a in sorted(affiliations, key=len, reverse=True):
+        al = a.lower()
+        if not any(al in bl for bl in final_low): final.append(a); final_low.append(al)
     return sorted(final)
 
 
-def main():
-    text = sys.stdin.read()
-    if not text or len(text.strip()) < 50:
-        print(json.dumps({"affiliations": []}))
-        return
-    affs = extract_affiliations(text)
-    print(json.dumps({"affiliations": affs}, ensure_ascii=False))
-
-
 if __name__ == "__main__":
-    main()
+    text = sys.stdin.read()
+    print(json.dumps({"affiliations": extract_affiliations(text) if len(text.strip()) >= 50 else []}, ensure_ascii=False))

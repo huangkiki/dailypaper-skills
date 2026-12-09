@@ -1,202 +1,99 @@
 #!/usr/bin/env python3
-"""
-backfill_links.py - Backfill paper note links to recommendation file.
+"""Backfill paper note links and canonicalize diversion table wikilinks."""
+from __future__ import annotations
 
-This script is part of daily-papers-notes (Step 3).
-
-Usage:
-    python3 backfill_links.py --recommendation YYYY-MM-DD-论文推荐.md
-    python3 backfill_links.py --recommendation YYYY-MM-DD-论文推荐.md --notes-dir 论文笔记
-
-The script:
-1. Scans the notes directory for existing paper notes
-2. Matches papers in the recommendation file with existing notes
-3. Inserts note links after the "来源" / "Source" line for each matched paper
-4. Updates "分流表" / "Reading priorities" to use the actual note filenames
-"""
-
-import argparse
-import re
-import sys
+import argparse, os, re, sys
 from pathlib import Path
 
 _SHARED_DIR = Path(__file__).resolve().parent.parent / "_shared"
-if str(_SHARED_DIR) not in sys.path:
-    sys.path.insert(0, str(_SHARED_DIR))
-
+if str(_SHARED_DIR) not in sys.path: sys.path.insert(0, str(_SHARED_DIR))
 from user_config import paper_notes_dir, paths_config
+
+_HDR_PREFIX_RE = re.compile(r"^\d+\.\s*")
+_SECTION_RE = re.compile(r"^### \d+\. (.+)$", re.MULTILINE)
+_NEXT_HDR_RE = re.compile(r"^#{1,3} ", re.MULTILINE)
+_SOURCE_RE = re.compile(r"^- \*\*(来源|Source)\*\*:.*$", re.MULTILINE)
+_EXISTING_NOTE_RE = re.compile(r"- 📒 \*\*(?:笔记|已有笔记|Note|Existing note)\*\*:")
+_TABLE_RE = re.compile(r"^## (?:分流表|Reading priorities)$.+?(?=^##|\Z)", re.MULTILINE | re.DOTALL)
 
 
 def scan_notes(notes_dir: Path | None = None) -> dict:
-    """Scan notes directory and build index of {method_name: note_path}."""
-    notes_index = {}
     notes_dir = notes_dir if notes_dir is not None else paper_notes_dir()
-    concepts_path = notes_dir / paths_config()["concepts_folder"]
-
-    if not notes_dir.exists():
-        return notes_index
-
-    # Scan all subdirectories (exclude _concept folder)
-    for md_file in notes_dir.rglob('*.md'):
-        # Skip concept notes
-        if md_file.is_relative_to(concepts_path) or md_file.stem == md_file.parent.name:
-            continue
-
-        # Use filename (without .md) as method name
-        method_name = md_file.stem
-        notes_index[method_name.lower()] = {
-            'name': method_name,
-            'path': md_file.relative_to(notes_dir.parent),
-        }
-
-    return notes_index
+    if not notes_dir.exists(): return {}
+    concepts_name = paths_config()["concepts_folder"]
+    concepts_real = os.path.realpath(notes_dir / concepts_name)
+    index: dict = {}
+    stack = [(str(notes_dir), notes_dir.name)]
+    while stack:
+        cur, rel_dir = stack.pop()
+        moc_name = f"{os.path.basename(cur)}.md"
+        with os.scandir(cur) as it:
+            for e in it:
+                name = e.name
+                if e.is_dir():
+                    if name == concepts_name or (e.is_symlink() and os.path.realpath(e.path) == concepts_real): continue
+                    stack.append((e.path, f"{rel_dir}/{name}"))
+                elif name.endswith(".md") and name != moc_name and e.is_file():
+                    stem = name[:-3]
+                    index[stem.lower()] = {"name": stem, "path": Path(f"{rel_dir}/{name}")}
+    return index
 
 
 def extract_method_name_from_title(title: str) -> str:
-    """Extract method name from paper title.
-
-    Examples:
-        "NavThinker: Action-Conditioned..." -> "NavThinker"
-        "HapticVLA: Contact-Rich..." -> "HapticVLA"
-        "ForceVLA2: Unleashing..." -> "ForceVLA2"
-    """
-    # Try to find text before colon
-    if ':' in title:
-        method_name = title.split(':')[0].strip()
-        # Clean up common patterns
-        method_name = re.sub(r'^\d+\.\s*', '', method_name)  # Remove "1. " prefix
-        return method_name
-    return title.split()[0] if title else ""
+    return _HDR_PREFIX_RE.sub("", title.split(":", 1)[0].strip()) if ":" in title else (title.split()[0] if title else "")
 
 
-def match_papers_with_notes(content: str, notes_index: dict) -> list:
-    """Match papers in recommendation with existing notes.
-
-    Returns list of dicts with paper_title, method_name, note_name, section_start, source_line_end
-    """
+def match_papers_with_notes(content: str, notes_index: dict) -> list[dict]:
     matches = []
-
-    # Find all paper sections (### N. Title pattern)
-    for m in re.finditer(r'^### \d+\. (.+)$', content, re.MULTILINE):
+    for m in _SECTION_RE.finditer(content):
+        nxt = _NEXT_HDR_RE.search(content, m.end())
+        sec = content[m.start():nxt.start() if nxt else len(content)]
+        sm = _SOURCE_RE.search(sec)
+        if not sm or _EXISTING_NOTE_RE.search(sec): continue
         paper_title = m.group(1).strip()
-        section_start = m.start()
-
-        # Find the next section end
-        next_section = re.search(r'^#{1,3} ', content[m.end():], re.MULTILINE)
-        section_end = m.end() + next_section.start() if next_section else len(content)
-
-        section_content = content[section_start:section_end]
-
-        # Extract method name from title
-        method_name = extract_method_name_from_title(paper_title)
-
-        # Look for "来源" line
-        source_match = re.search(r'^- \*\*(来源|Source)\*\*:.*$', section_content, re.MULTILINE)
-        if not source_match:
-            continue
-
-        source_line_end = source_match.end()
-
-        # Check if note link already exists
-        if re.search(r'- 📒 \*\*(?:笔记|已有笔记|Note|Existing note)\*\*:', section_content):
-            continue  # Already has note link
-
-        # Try to match with existing notes
-        method_lower = method_name.lower()
-        if method_lower in notes_index:
-            matches.append({
-                'paper_title': paper_title,
-                'method_name': method_name,
-                'note_name': notes_index[method_lower]['name'],
-                'note_label': 'Note' if source_match.group(1) == 'Source' else '笔记',
-                'section_start': section_start,
-                'source_line_end': section_start + source_line_end,
-            })
-
+        method = extract_method_name_from_title(paper_title)
+        if hit := notes_index.get(method.lower()):
+            matches.append({"paper_title": paper_title, "method_name": method, "note_name": hit["name"],
+                            "note_label": "Note" if sm.group(1) == "Source" else "笔记",
+                            "section_start": m.start(), "source_line_end": m.start() + sm.end()})
     return matches
 
 
+def _apply_diversion_table(content: str, matches: list[dict]) -> str:
+    tm = _TABLE_RE.search(content)
+    if not tm: return content
+    tbl = tm.group(0)
+    for m in matches:
+        if m["method_name"] != m["note_name"]:
+            tbl = re.sub(rf"\[\[{re.escape(m['method_name'])}\]\]", f"[[{m['note_name']}]]", tbl, flags=re.IGNORECASE)
+    return content[:tm.start()] + tbl + content[tm.end():]
+
+
+def update_diversion_table(recommendation_path: Path, notes_index: dict, matches: list) -> None:
+    content = recommendation_path.read_text(encoding="utf-8")
+    updated = _apply_diversion_table(content, matches)
+    if updated != content: recommendation_path.write_text(updated, encoding="utf-8")
+
+
 def backfill_links(recommendation_path: Path, notes_index: dict) -> int:
-    """Backfill note links to recommendation file."""
-    with open(recommendation_path, 'r', encoding='utf-8') as f:
-        content = f.read()
-
+    content = recommendation_path.read_text(encoding="utf-8")
     matches = match_papers_with_notes(content, notes_index)
-
-    if not matches:
-        print("No papers matched with existing notes")
-        return 0
-
-    # Insert note links (in reverse order to preserve positions)
-    for match in reversed(matches):
-        insert_text = f'\n- 📒 **{match["note_label"]}**: [[{match["note_name"]}]]'
-        content = (
-            content[:match['source_line_end']] +
-            insert_text +
-            content[match['source_line_end']:]
-        )
-
-    with open(recommendation_path, 'w', encoding='utf-8') as f:
-        f.write(content)
-
-    # Update 分流表 wikilinks
-    update_diversion_table(recommendation_path, notes_index, matches)
-
+    if not matches: return 0
+    for m in reversed(matches):
+        pos = m["source_line_end"]
+        content = content[:pos] + f"\n- 📒 **{m['note_label']}**: [[{m['note_name']}]]" + content[pos:]
+    recommendation_path.write_text(_apply_diversion_table(content, matches), encoding="utf-8")
     return len(matches)
 
 
-def update_diversion_table(recommendation_path: Path, notes_index: dict, matches: list):
-    """Update the 分流表 section to use correct wikilink names."""
-    with open(recommendation_path, 'r', encoding='utf-8') as f:
-        content = f.read()
-
-    # Find 分流表 section
-    table_match = re.search(r'^## (?:分流表|Reading priorities)$.+?(?=^##|\Z)', content, re.MULTILINE | re.DOTALL)
-    if not table_match:
-        return
-
-    table_start = table_match.start()
-    table_end = table_match.end()
-    table_content = content[table_start:table_end]
-
-    # Update wikilinks for papers that have notes
-    for match in matches:
-        if match['method_name'] != match['note_name']:
-            # Update the wikilink but keep the description
-            table_content = re.sub(
-                rf'\[\[{re.escape(match["method_name"])}\]\]',
-                f'[[{match["note_name"]}]]',
-                table_content,
-                flags=re.IGNORECASE
-            )
-
-    # Replace the table in content
-    content = content[:table_start] + table_content + content[table_end:]
-
-    with open(recommendation_path, 'w', encoding='utf-8') as f:
-        f.write(content)
+def main() -> None:
+    p = argparse.ArgumentParser(description="Backfill paper note links")
+    p.add_argument("--recommendation", required=True); p.add_argument("--notes-dir")
+    args = p.parse_args(); rec_path = Path(args.recommendation)
+    if not rec_path.exists(): print(f"Error: Recommendation file not found: {rec_path}", file=sys.stderr); sys.exit(1)
+    idx = scan_notes(Path(args.notes_dir) if args.notes_dir else None)
+    print(f"Found {len(idx)} paper notes\nAdded {backfill_links(rec_path, idx)} note links to recommendation file")
 
 
-def main():
-    parser = argparse.ArgumentParser(description='Backfill paper note links')
-    parser.add_argument('--recommendation', required=True, help='Path to recommendation file')
-    parser.add_argument('--notes-dir', help='Path to notes directory (default: from config)')
-
-    args = parser.parse_args()
-
-    recommendation_path = Path(args.recommendation)
-    if not recommendation_path.exists():
-        print(f"Error: Recommendation file not found: {recommendation_path}", file=sys.stderr)
-        sys.exit(1)
-
-    # Scan notes
-    notes_index = scan_notes(Path(args.notes_dir) if args.notes_dir else None)
-    print(f"Found {len(notes_index)} paper notes")
-
-    # Backfill links
-    count = backfill_links(recommendation_path, notes_index)
-    print(f"Added {count} note links to recommendation file")
-
-
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

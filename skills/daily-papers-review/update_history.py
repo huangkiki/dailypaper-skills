@@ -1,181 +1,84 @@
 #!/usr/bin/env python3
-"""
-update_history.py - Update the recommendation history file.
+"""Update the DailyPapers .history.json with O(N+M) deduplication and 30-day retention."""
+from __future__ import annotations
 
-This script is part of daily-papers-review (Phase 6).
-
-Usage:
-    python3 update_history.py --arxiv-ids ID1 ID2 ... --date YYYY-MM-DD
-    python3 update_history.py --from-enriched /tmp/daily_papers_enriched.json --date YYYY-MM-DD
-    python3 update_history.py --from-recommendation YYYY-MM-DD-论文推荐.md --date YYYY-MM-DD
-
-    # Cross-platform (auto-detect paths)
-    python3 update_history.py --date 2026-03-17
-
-The script:
-1. Reads existing history from {vault}/DailyPapers/.history.json
-2. Adds new entries for papers not already in history
-3. Preserves the earliest date for papers that are re-recommended
-4. Removes entries older than 30 days
-5. Writes back to .history.json
-"""
-
-import argparse
-import json
-import re
-import sys
+import argparse, json, re, sys
 from datetime import datetime, timedelta
 from pathlib import Path
 
 _SHARED_DIR = Path(__file__).resolve().parent.parent / "_shared"
-if str(_SHARED_DIR) not in sys.path:
-    sys.path.insert(0, str(_SHARED_DIR))
+if str(_SHARED_DIR) not in sys.path: sys.path.insert(0, str(_SHARED_DIR))
+from user_config import daily_papers_dir, temp_file_path
 
-from user_config import obsidian_vault_path, temp_file_path
-
-HISTORY_FILE = obsidian_vault_path() / "DailyPapers" / ".history.json"
+HISTORY_FILE = daily_papers_dir() / ".history.json"
 DAYS_TO_KEEP = 30
+_ABS_RE, _SEC_RE = re.compile(r"arxiv\.org/abs/(\d+\.\d+)"), re.compile(r"^### \d+\. (.+)$", re.MULTILINE)
 
 
 def load_history() -> list:
-    """Load existing history or return empty list."""
-    if not HISTORY_FILE.exists():
-        return []
-    try:
-        with open(HISTORY_FILE, 'r', encoding='utf-8') as f:
-            return json.load(f)
-    except (json.JSONDecodeError, FileNotFoundError):
-        return []
+    try: return json.loads(HISTORY_FILE.read_text(encoding="utf-8")) if HISTORY_FILE.exists() else []
+    except (json.JSONDecodeError, OSError): return []
 
 
-def save_history(history: list):
-    """Save history to file."""
+def save_history(history: list) -> None:
     HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with open(HISTORY_FILE, 'w', encoding='utf-8') as f:
-        json.dump(history, f, ensure_ascii=False, indent=2)
+    HISTORY_FILE.write_text(json.dumps(history, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
 
 def extract_arxiv_id_from_url(url: str) -> str:
-    """Extract arXiv ID from URL."""
-    m = re.search(r'arxiv\.org/abs/(\d+\.\d+)', url)
+    m = _ABS_RE.search(url)
     return m.group(1) if m else ""
 
 
-def load_from_enriched(path: str) -> list:
-    """Load papers from enriched JSON file."""
-    with open(path, 'r', encoding='utf-8') as f:
-        papers = json.load(f)
-
-    entries = []
-    for p in papers:
-        arxiv_id = p.get('arxiv_id', '')
-        if not arxiv_id:
-            url = p.get('url', '')
-            arxiv_id = extract_arxiv_id_from_url(url)
-
-        if arxiv_id:
-            entries.append({
-                'id': arxiv_id,
-                'title': p.get('title', '')[:200],
-                'score': p.get('score', 0),
-            })
-    return entries
+def load_from_enriched(path: str) -> list[dict]:
+    return [{"id": aid, "title": p.get("title", "")[:200], "score": p.get("score", 0)}
+            for p in json.loads(Path(path).read_text(encoding="utf-8"))
+            if (aid := p.get("arxiv_id") or extract_arxiv_id_from_url(p.get("url", "")))]
 
 
-def load_from_recommendation(path: str) -> list:
-    """Load papers from recommendation markdown file."""
-    with open(path, 'r', encoding='utf-8') as f:
-        content = f.read()
-
-    # Extract arXiv IDs from links
-    arxiv_ids = re.findall(r'arxiv\.org/abs/(\d+\.\d+)', content)
-
-    # Extract paper titles (### N. Title pattern)
-    titles = {}
-    for m in re.finditer(r'^### \d+\. (.+)$', content, re.MULTILINE):
-        title = m.group(1).strip()
-        # Extract arXiv ID from nearby lines
-        idx = len(titles)
-        titles[idx] = title
-
-    entries = []
-    for arxiv_id in arxiv_ids:
-        entries.append({
-            'id': arxiv_id,
-            'title': '',  # Would need more complex parsing to match
-        })
-    return entries
+def load_from_recommendation(path: str) -> list[dict]:
+    content = Path(path).read_text(encoding="utf-8")
+    sections = list(_SEC_RE.finditer(content))
+    if not sections: return [{"id": aid, "title": ""} for aid in _ABS_RE.findall(content)]
+    return [{"id": am.group(1), "title": m.group(1).strip()[:200]}
+            for i, m in enumerate(sections)
+            if (am := _ABS_RE.search(content, m.start(), sections[i + 1].start() if i + 1 < len(sections) else len(content)))]
 
 
-def update_history(entries: list, date: str, preserve_earliest: bool = True):
-    """Update history with new entries."""
-    history = load_history()
-
-    # Build index of existing IDs
-    existing_ids = {h.get('id') for h in history if h.get('id')}
-
-    # Add new entries
+def update_history(entries: list, date: str, preserve_earliest: bool = True) -> int:
+    by_id: dict[str, dict] = {}
+    for h in load_history():
+        aid, hdate = h.get("id", ""), h.get("date", "")
+        if not aid: continue
+        prev = by_id.get(aid)
+        if prev is None or (hdate and (not prev["date"] or hdate < prev["date"])):
+            by_id[aid] = {"id": aid, "date": hdate, "title": h.get("title", "")}
     added = 0
-    for entry in entries:
-        arxiv_id = entry.get('id', '')
-        if not arxiv_id:
-            continue
-
-        if arxiv_id not in existing_ids:
-            history.append({
-                'id': arxiv_id,
-                'date': date,
-                'title': entry.get('title', ''),
-            })
-            existing_ids.add(arxiv_id)
-            added += 1
-        elif preserve_earliest:
-            # Update to preserve earliest date
-            for h in history:
-                if h.get('id') == arxiv_id:
-                    if h.get('date', '') > date:
-                        h['date'] = date
-                    break
-
-    # Remove old entries (older than 30 days)
-    cutoff_date = (datetime.strptime(date, '%Y-%m-%d') - timedelta(days=DAYS_TO_KEEP)).strftime('%Y-%m-%d')
-    history = [h for h in history if h.get('date', '') >= cutoff_date]
-
-    save_history(history)
+    for e in entries:
+        aid = e.get("id", "")
+        if not aid: continue
+        prev = by_id.get(aid)
+        if prev is None:
+            by_id[aid] = {"id": aid, "date": date, "title": e.get("title", "")}; added += 1
+        elif preserve_earliest and (not prev["date"] or prev["date"] > date):
+            prev["date"] = date
+    cutoff = (datetime.strptime(date, "%Y-%m-%d") - timedelta(days=DAYS_TO_KEEP)).strftime("%Y-%m-%d")
+    save_history([h for h in by_id.values() if h["date"] >= cutoff])
     return added
 
 
-def main():
-    parser = argparse.ArgumentParser(description='Update recommendation history')
-    parser.add_argument('--arxiv-ids', nargs='+', help='arXiv IDs to add')
-    parser.add_argument('--from-enriched', help='Path to enriched JSON file')
-    parser.add_argument('--from-recommendation', help='Path to recommendation markdown file')
-    parser.add_argument('--date', required=True, help='Date (YYYY-MM-DD)')
-
-    args = parser.parse_args()
-
-    entries = []
-
-    if args.arxiv_ids:
-        entries = [{'id': aid, 'title': ''} for aid in args.arxiv_ids]
-    elif args.from_enriched:
-        entries = load_from_enriched(args.from_enriched)
-    elif args.from_recommendation:
-        entries = load_from_recommendation(args.from_recommendation)
-    else:
-        # Auto-detect: try to load from default temp path
-        auto_enriched = temp_file_path('daily_papers_enriched.json')
-        if auto_enriched.exists():
-            print(f"[update_history] Auto-detected input: {auto_enriched}", file=sys.stderr)
-            entries = load_from_enriched(str(auto_enriched))
-        else:
-            print("Error: Must specify --arxiv-ids, --from-enriched, or --from-recommendation", file=sys.stderr)
-            print(f"  Or ensure {temp_file_path('daily_papers_enriched.json')} exists", file=sys.stderr)
-            sys.exit(1)
-
-    added = update_history(entries, args.date)
-    print(f"Added {added} new entries to history")
+def main() -> None:
+    p = argparse.ArgumentParser(description="Update recommendation history")
+    p.add_argument("--arxiv-ids", nargs="+"); p.add_argument("--from-enriched"); p.add_argument("--from-recommendation")
+    p.add_argument("--date", required=True)
+    args = p.parse_args()
+    if args.arxiv_ids: entries = [{"id": aid, "title": ""} for aid in args.arxiv_ids]
+    elif args.from_enriched: entries = load_from_enriched(args.from_enriched)
+    elif args.from_recommendation: entries = load_from_recommendation(args.from_recommendation)
+    elif (auto := temp_file_path("daily_papers_enriched.json")).exists(): entries = load_from_enriched(str(auto))
+    else: print("Error: Must specify --arxiv-ids, --from-enriched, or --from-recommendation", file=sys.stderr); sys.exit(1)
+    print(f"Added {update_history(entries, args.date)} new entries to history")
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

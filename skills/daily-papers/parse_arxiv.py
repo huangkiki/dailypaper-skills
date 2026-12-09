@@ -1,86 +1,36 @@
 #!/usr/bin/env python3
-"""
-arXiv API XML → JSON 解析器
-stdin 接收 arXiv API 的 Atom XML 响应，stdout 输出 JSON 数组。
-零外部依赖，仅使用标准库。
-
-用法:
-    curl -s "https://export.arxiv.org/api/query?..." | python3 parse_arxiv.py
-"""
+"""arXiv Atom XML -> JSON parser (stdlib only)."""
+from __future__ import annotations
 
 import json
 import sys
 import xml.etree.ElementTree as ET
 
-NS = {
-    "atom": "http://www.w3.org/2005/Atom",
-    "arxiv": "http://arxiv.org/schemas/atom",
-}
+_ATOM, _ARXIV = "{http://www.w3.org/2005/Atom}", "{http://arxiv.org/schemas/atom}"
 
 
 def parse(xml_text: str) -> list[dict]:
-    root = ET.fromstring(xml_text)
-    papers = []
-
-    for entry in root.findall("atom:entry", NS):
-        title_el = entry.find("atom:title", NS)
-        summary_el = entry.find("atom:summary", NS)
-        published_el = entry.find("atom:published", NS)
-        id_el = entry.find("atom:id", NS)
-
-        if title_el is None or summary_el is None:
-            continue
-
-        title = " ".join(title_el.text.split())
-        abstract = " ".join(summary_el.text.split())
-        url = id_el.text.strip() if id_el is not None else ""
-        date = published_el.text[:10] if published_el is not None else ""
-
-        # arXiv ID from URL
-        arxiv_id = url.split("/abs/")[-1] if "/abs/" in url else ""
-
-        # authors (all)
-        author_els = entry.findall("atom:author", NS)
-        names = []
-        affiliations = set()
-        for author_el in author_els:
-            name_el = author_el.find("atom:name", NS)
-            if name_el is not None and name_el.text:
-                names.append(name_el.text.strip())
-            for aff_el in author_el.findall("arxiv:affiliation", NS):
-                if aff_el.text and aff_el.text.strip():
-                    affiliations.add(aff_el.text.strip())
-        authors = ", ".join(names)
-
-        # primary category
-        cat_el = entry.find("arxiv:primary_category", NS)
-        category = cat_el.get("term", "") if cat_el is not None else ""
-
+    papers: list[dict] = []
+    for e in ET.fromstring(xml_text).findall(f"{_ATOM}entry"):
+        t_el, s_el = e.find(f"{_ATOM}title"), e.find(f"{_ATOM}summary")
+        if t_el is None or s_el is None: continue
+        id_el, pub_el, cat_el = e.find(f"{_ATOM}id"), e.find(f"{_ATOM}published"), e.find(f"{_ARXIV}primary_category")
+        url = (id_el.text or "").strip() if id_el is not None else ""
+        aid = url.split("/abs/")[-1] if "/abs/" in url else ""
+        names = [nel.text.strip() for a in e.findall(f"{_ATOM}author") if (nel := a.find(f"{_ATOM}name")) is not None and nel.text]
+        affils = {af.text.strip() for a in e.findall(f"{_ATOM}author") for af in a.findall(f"{_ARXIV}affiliation") if af.text and af.text.strip()}
         papers.append({
-            "title": title,
-            "authors": authors,
-            "affiliations": ", ".join(sorted(affiliations)) if affiliations else "",
-            "abstract": abstract,
-            "url": url,
-            "pdf": f"https://arxiv.org/pdf/{arxiv_id}" if arxiv_id else "",
-            "date": date,
-            "score": 0,
-            "category": category,
-            "source": "arxiv",
+            "title": " ".join((t_el.text or "").split()), "authors": ", ".join(names),
+            "affiliations": ", ".join(sorted(affils)) if affils else "", "abstract": " ".join((s_el.text or "").split()),
+            "url": url, "pdf": f"https://arxiv.org/pdf/{aid}" if aid else "",
+            "date": ((pub_el.text or "")[:10]) if pub_el is not None else "",
+            "score": 0, "category": cat_el.get("term", "") if cat_el is not None else "", "source": "arxiv",
         })
-
     return papers
 
 
 if __name__ == "__main__":
-    xml_input = sys.stdin.read()
-    if not xml_input.strip():
-        print("[]")
-        sys.exit(0)
-    try:
-        result = parse(xml_input)
-        print(json.dumps(result, ensure_ascii=False))
-    except ET.ParseError as e:
-        print(f"XML parse error: {e}", file=sys.stderr)
-        print("[]")
-        sys.exit(1)
+    raw = sys.stdin.read()
+    if not raw.strip(): print("[]"); raise SystemExit(0)
+    try: print(json.dumps(parse(raw), ensure_ascii=False))
+    except ET.ParseError as err: print(f"XML parse error: {err}", file=sys.stderr); print("[]"); raise SystemExit(1)

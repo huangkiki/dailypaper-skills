@@ -5,6 +5,7 @@ skills/paper-reader/assets/collection_mapping.json
 __pycache__/
 *.pyc
 .pytest_cache/
+.hypothesis/
 
 # Editor
 .vscode/

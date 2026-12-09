@@ -12,7 +12,7 @@ Recommend today's papers.
 
 One request runs **discovery → selection → review → priority paper notes**. You can also send just an arXiv link for a full reading and automatic saving to your configured Obsidian vault or Markdown library.
 
-[🎬 Demo](#-see-it-in-use) · [🧭 Prompts](#-everyday-prompts) · [🚀 Get started](#-get-started) · [📖 Detailed guide (Chinese)](docs/usage.md)
+[🎬 Demo](#-see-it-in-use) · [🧭 Prompts](#-everyday-prompts) · [🚀 Get started](#-get-started) · [⚡ Performance & Verification](#-performance-lean-codebase--verification) · [📖 Detailed guide (Chinese)](docs/usage.md)
 
 ## 🎬 See it in use
 
@@ -148,14 +148,29 @@ These are historical **scoring-stage measurements** including the host model's r
 
 </details>
 
+## ⚡ Performance, Lean Codebase & Verification
+
+The local processing pipeline (keyword scoring, arXiv HTML enrichment, affiliation extraction, Web Viewer indexing/search, link backfilling, MOC generation, history dedup, and daemon title matching) has been accelerated, slimmed down, and formally checked:
+
+| Metric | Before | After | Scope & Caveats |
+| --- | --- | --- | --- |
+| **Local hot-path latency** | `2,421.3 ms` | **`~23.8 ms` (>100×)** | Measured on Linux x86_64 across 10 offline hot paths (3,000-paper scoring, 50 HTML enrichments, 500 affiliation extractions, Web Viewer, MOCs, backfill, etc.); excludes network fetches and LLM inference |
+| **Optional native accelerator** | Pure-Python regex scans | Zero-dependency [`_fastcore.c`](skills/_shared/_fastcore.c) (C11/AVX2) | Auto-compiled and cached by source hash on first run; transparently falls back to equivalent pure Python on Windows, without a C compiler, or with `DAILYPAPER_NO_NATIVE=1` |
+| **Core production codebase** | 6,113 lines (22 `.py` files) | **2,777 `.py` lines (-54.6%)** / **3,049 incl. C (-50.1%)** | Preserves existing skill layout, CLI flags, configuration schema, and bilingual outputs |
+| **Property tests & formal invariants** | 54 unit tests | **84 dual-backend tests + 26 Z3 checks** | [`test_properties_and_bugs.py`](tests/test_properties_and_bugs.py) turns historical bug fixes and native-vs-Python differential equivalence into Hypothesis tests; [`verify_invariants.py`](scripts/verify_invariants.py) proves 18 Z3 invariants, verifies 6 code properties, and documents 2 boundary counterexamples |
+
 ## 🛠️ Development
 
 [Architecture (Chinese)](ARCHITECTURE.md) · [Agent integration (Chinese)](docs/agents.md) · [Usage (Chinese)](docs/usage.md)
 
 ```bash
-python3 -m pip install -r web-viewer/requirements.txt
+python3 -m pip install -r web-viewer/requirements.txt hypothesis z3-solver
 python3 -m unittest discover -s tests -v
+DAILYPAPER_NO_NATIVE=1 python3 -m unittest discover -s tests -v
+python3 scripts/verify_invariants.py
 ```
+
+If `hypothesis` is not installed, `python3 -m unittest discover -s tests -v` skips the property suite cleanly and still runs the remaining unit and regression tests.
 
 Usage examples, adaptation feedback, issues, and pull requests are welcome. For bugs, include your agent/OS version, failing stage, and sanitized logs.
 

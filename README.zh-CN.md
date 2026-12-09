@@ -12,7 +12,7 @@
 
 一次跑完 **抓取 → 筛选 → 点评 → 重点论文笔记**。也可以直接丢一个 arXiv 链接，自动精读并保存到已配置的 Obsidian / Markdown 笔记库。
 
-[🎬 看演示](#-先看效果) · [🧭 常用指令](#-平时怎么用) · [🚀 开始使用](#-开始使用) · [📖 详细指南](docs/usage.md)
+[🎬 看演示](#-先看效果) · [🧭 常用指令](#-平时怎么用) · [🚀 开始使用](#-开始使用) · [⚡ 性能与验证](#-性能精简与验证) · [📖 详细指南](docs/usage.md)
 
 ## 🎬 先看效果
 
@@ -150,14 +150,29 @@ Agent 会完成筛选、点评和重点论文笔记，并告诉你产物位置�
 
 </details>
 
+## ⚡ 性能、精简与验证
+
+面向本地脚本热路径（评分、HTML 富化、机构抽取、Web Viewer 索引/搜索、链接回填、目录生成、历史去重与守护进程匹配）完成了一轮加速、瘦身与形式化校验：
+
+| 维度 | 优化前 | 优化后 | 说明与边界 |
+| --- | --- | --- | --- |
+| **本地热路径总耗时** | `2,421.3 ms` | **`~23.8 ms`（>100×）** | Linux x86_64 实测 10 项离线热路径（3,000 篇评分、50 篇 HTML 富化、500 篇机构抽取、Web Viewer、MOC、回填等）；不含外部网络抓取与 LLM 推理延迟 |
+| **可选原生加速内核** | 纯 Python 正则扫描 | 零依赖 [`_fastcore.c`](skills/_shared/_fastcore.c)（C11/AVX2） | 首次运行按源码哈希自动编译缓存；Windows、无 C 编译器环境或设置 `DAILYPAPER_NO_NATIVE=1` 时透明回退到等价纯 Python 实现 |
+| **核心生产代码体量** | 6,113 行（22 个 `.py`） | **2,777 行 `.py`（-54.6%）** / **3,049 行含 C（-50.1%）** | 保持既有技能目录、CLI 参数、配置结构与双语输出兼容 |
+| **属性测试与形式化不变量** | 54 项基础单测 | **84 项双后端测试 + 26 项 Z3 检查** | [`test_properties_and_bugs.py`](tests/test_properties_and_bugs.py) 将历史缺陷与原生/纯 Python 差分等价转为 Hypothesis 属性测试；[`verify_invariants.py`](scripts/verify_invariants.py) 用 Z3 证明 18 项不变量、验证 6 项代码性质并记录 2 项边界反例 |
+
 ## 🛠️ 开发与贡献
 
 [架构说明](ARCHITECTURE.md) · [Agent 接入](docs/agents.md) · [使用指南](docs/usage.md)
 
 ```bash
-python3 -m pip install -r web-viewer/requirements.txt
+python3 -m pip install -r web-viewer/requirements.txt hypothesis z3-solver
 python3 -m unittest discover -s tests -v
+DAILYPAPER_NO_NATIVE=1 python3 -m unittest discover -s tests -v
+python3 scripts/verify_invariants.py
 ```
+
+未安装 `hypothesis` 时，`python3 -m unittest discover -s tests -v` 仍会自动跳过属性测试并运行其余单测与回归检查。
 
 欢迎分享用法、适配反馈，或提交 Issue / PR。反馈问题时请附 Agent 与系统版本、失败阶段，以及去除敏感信息的日志。
 
