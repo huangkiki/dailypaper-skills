@@ -145,7 +145,8 @@ def extract_method_names(html: str, paper_title: str) -> list[str]:
         buf = getattr(_TLS, "buf", None)
         if buf is None: buf = _TLS.buf = ctypes.create_string_buffer(4096)
         b = html.encode("ascii") if html.isascii() else html.encode("utf-8")
-        cands = buf.raw[:_TOK_FN(b, len(b), buf, 4096)].decode("ascii", "ignore").splitlines()
+        n = _TOK_FN(b, len(b), buf, 4096)
+        cands = buf.raw[:n].decode("ascii", "ignore").splitlines()
     else:
         cands = [n for n, c in Counter(_METHOD_TOKEN_RE.findall(strip_tags(html))).most_common(40) if c >= 2]
     out, seen = [], set()
